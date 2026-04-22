@@ -1,118 +1,154 @@
-# Drosera Trap Foundry Template
+# Oracle Deviation Trap
 
-This repo is for quickly bootstrapping a new Drosera project. It includes instructions for creating your first trap, deploying it to the Drosera network, and updating it on the fly.
+A Drosera trap that detects oracle price manipulation attacks by monitoring Chainlink price feeds for abnormal deviations between blocks.
 
-[![view - Documentation](https://img.shields.io/badge/view-Documentation-blue?style=for-the-badge)](https://dev.drosera.io "Project documentation")
-[![Twitter](https://img.shields.io/twitter/follow/DroseraNetwork?style=for-the-badge)](https://x.com/DroseraNetwork)
+## Real-World Hack: Drift Protocol ($9M Loss)
 
-## Configure dev environment
+In December 2023, the Drift Protocol on Solana was exploited for approximately **$9 million** through an oracle manipulation attack. The attacker manipulated the oracle price feed that Drift relied on for pricing perpetual futures positions, allowing them to open artificially profitable positions and drain funds from the protocol. The price deviation between the manipulated oracle and the true market price exceeded 15% within a very short window -- far outside normal market volatility.
 
-```bash
-curl -L https://foundry.paradigm.xyz | bash
-foundryup
+If an on-chain monitoring trap had been watching the oracle price feed and detected the sudden, extreme deviation, the protocol could have paused trading before the attacker could extract funds.
 
-# The trap-foundry-template utilizes node modules for dependency management
-# install Bun (optional)
-curl -fsSL https://bun.sh/install | bash
+## Attack Vector: Oracle Price Manipulation
 
-# install node modules
-bun install
+Oracle manipulation attacks follow a common pattern:
 
-# install vscode (optional)
-# - add solidity extension JuanBlanco.solidity
+1. **Attacker identifies a protocol** that depends on a single oracle price feed for critical operations (liquidations, minting, swaps).
+2. **Attacker manipulates the oracle** -- either by exploiting low-liquidity TWAP sources, compromising the oracle itself, or using flash loans to temporarily distort spot prices that feed into the oracle.
+3. **Protocol reads the manipulated price** and executes operations at the distorted price (e.g., minting unbacked debt, triggering unfair liquidations, or settling trades at artificial prices).
+4. **Attacker profits** from the price discrepancy before the oracle corrects.
 
-# install drosera-cli
-curl -L https://app.drosera.io/install | bash
-droseraup
+The key indicator is a **sudden, large price deviation** that does not reflect genuine market movement.
+
+## How the Trap Works
+
+### Data Collection (`collect()`)
+
+Every block, the trap reads the latest price data from the Chainlink ETH/USD price feed (`0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419`):
+
+- **`reportedPrice`** -- The current price answer from `latestRoundData()`
+- **`updatedAt`** -- The timestamp of the last oracle update
+- **`blockNumber`** -- The current block number
+
+If the Chainlink call reverts (e.g., feed is down), all values default to zero so the trap does not produce false positives from failed reads.
+
+### Trigger Logic (`shouldRespond()`)
+
+The trap compares the **current** block's data with the **previous** block's data and triggers on two conditions:
+
+**Condition 1: Price Deviation > 15%**
+
+```
+absolute_diff = |current_price - previous_price|
+deviation_bps = (absolute_diff * 10000) / previous_price
+TRIGGER if deviation_bps > 1500 (15%)
 ```
 
-open the VScode preferences and Select `Soldity: Change workpace compiler version (Remote)`
+**Condition 2: Stale Oracle Detection**
 
-Select version `0.8.12`
+```
+TRIGGER if current_block > previous_block + 300
+         AND current_updatedAt == previous_updatedAt
+```
 
-## Quick Start
+If the oracle has not updated for 300+ blocks (~1 hour on Ethereum) while the trap is still sampling, the feed is considered stale and potentially compromised.
 
-The following drosera commands set the `DROSERA_PRIVATE_KEY` environment variable in the command line but you can also use a `.env` file to store the private key of the account you want to use to deploy the trap.
+## Threshold Values
 
-### Hello World Trap
+| Parameter | Value | Rationale |
+|-----------|-------|-----------|
+| `DEVIATION_THRESHOLD_BPS` | 1500 (15%) | ETH/USD rarely moves more than 10% in a single block under normal conditions. A 15% threshold catches manipulation while avoiding false positives during volatile markets. |
+| Stale oracle threshold | 300 blocks (~1 hour) | Chainlink ETH/USD typically updates every heartbeat (~1 hour) or on 0.5% deviation. If the oracle goes 300+ blocks without updating, the feed may be compromised or decommissioned. |
+| `block_sample_size` | 10 | Provides a rolling window of 10 blocks for comparison, giving operators enough context to detect multi-block manipulation. |
 
-The drosera.toml file is configured to deploy a simple "Hello, World!" trap. Ensure the drosera.toml file is set to the following configuration:
+## Configuration (`drosera.toml`)
 
 ```toml
-response_contract = "0xdA890040Af0533D98B9F5f8FE3537720ABf83B0C"
-response_function = "helloworld(string)"
+ethereum_rpc = "https://ethereum-hoodi-rpc.publicnode.com"
+drosera_rpc = "https://relay.hoodi.drosera.io"
+eth_chain_id = 560048
+drosera_address = "0x91cB447BaFc6e0EA0F4Fe056F5a9b1F14bb06e5D"
+
+[traps.oracle_deviation_trap]
+path = "out/OracleDeviationTrap.sol/OracleDeviationTrap.json"
+response_contract = "0x0000000000000000000000000000000000000000"
+response_function = "emergencyPause()"
+cooldown_period_blocks = 33
+min_number_of_operators = 1
+max_number_of_operators = 2
+block_sample_size = 10
+private_trap = false
+whitelist = []
 ```
 
-To deploy the trap, run the following commands:
+| Field | Description |
+|-------|-------------|
+| `ethereum_rpc` | RPC endpoint for the Ethereum chain being monitored (Hoodi testnet) |
+| `drosera_rpc` | RPC endpoint for the Drosera relay network |
+| `eth_chain_id` | Chain ID of the target network |
+| `drosera_address` | Address of the Drosera protocol contract |
+| `path` | Path to the compiled trap artifact (produced by `forge build`) |
+| `response_contract` | Address of the contract to call when the trap triggers (set to zero address as placeholder) |
+| `response_function` | Function signature to call on the response contract |
+| `cooldown_period_blocks` | Minimum blocks between consecutive responses (prevents spam) |
+| `min_number_of_operators` | Minimum Drosera operators required to reach consensus |
+| `max_number_of_operators` | Maximum operators that can participate |
+| `block_sample_size` | Number of consecutive blocks to collect data for |
+| `private_trap` | Whether this trap is restricted to whitelisted operators |
+
+## Architecture
+
+```
++---------------------+         +---------------------+
+|   Chainlink Oracle  |         |   Drosera Network   |
+|   ETH/USD Feed      |         |   (Operators)       |
+| 0x5f4eC3Df9cbd...   |         |                     |
++----------+----------+         +----------+----------+
+           |                               |
+           | latestRoundData()             | consensus
+           v                               v
++----------+----------+         +----------+----------+
+|                     |         |                     |
+|  OracleDeviationTrap|-------->|   shouldRespond()   |
+|                     |         |                     |
+|  collect():         |         |  Compare blocks:    |
+|  - reportedPrice    |         |  - deviation > 15%? |
+|  - updatedAt        |         |  - oracle stale?    |
+|  - blockNumber      |         |                     |
++---------------------+         +----------+----------+
+                                           |
+                                           | if triggered
+                                           v
+                                +----------+----------+
+                                |  Response Contract   |
+                                |  emergencyPause()    |
+                                +---------------------+
+```
+
+## Build
 
 ```bash
-# Compile the Trap
-forge build
-
-# Deploy the Trap
-DROSERA_PRIVATE_KEY=0x.. drosera apply
+npm install && forge build
 ```
 
-After successfully deploying the trap, the CLI will add an `address` field to the `drosera.toml` file.
-
-Congratulations! You have successfully deployed your first trap!
-
-### Response Trap
-
-You can then update the trap by changing its logic and recompling it or changing the path field in the `drosera.toml` file to point to the Response Trap.
-
-The Response Trap is designed to trigger a response at a specific block number. To test the Response Trap, pick a future block number and update the Response Trap.
-Specify a response contract address and function signature in the drosera.toml file to the following:
-
-```toml
-response_contract = "0x183D78491555cb69B68d2354F7373cc2632508C7"
-response_function = "responseCallback(uint256)"
-```
-
-Finally, deploy the Response Trap by running the following commands:
-
-```bash
-# Compile the Trap
-forge build
-
-# Deploy the Trap
-DROSERA_PRIVATE_KEY=0x.. drosera apply
-```
-
-> Note: The `DROSERA_PRIVATE_KEY` environment variable can be used to deploy traps. You can also set it in the drosera.toml file as `private_key = "0x.."`.
-
-
-### Transfer Event Trap
-The TransferEventTrap is an example of how a Trap can parse event logs from a block and respond to a specific ERC-20 token transfer events.
-
-To deploy the Transfer Event Trap, uncomment the `transfer_event_trap` section in the `drosera.toml` file. Add the token address to the `tokenAddress` constant in the `TransferEventTrap.sol` file and then deploy the trap.
-
-### Alert Trap
-The AlertTrap is an example of how a Trap can parse event logs from a block and alert on a specific ERC-20 token transfer events.
-
-To deploy the Alert Trap, run the following commands:
-
-```bash
-forge build
-
-DROSERA_PRIVATE_KEY=0x.. drosera -c drosera.alerts.toml.j2 apply
-```
-
-> Note: The `.j2` file extension is used to indicate that the file is a jinja template and environment variables can be used in the file by wrapping them in `{{ env.VARIABLE_NAME }}`.
-
-Once configured properly, you can test the alert integration by running the following command;
-
-```bash
-DROSERA_PRIVATE_KEY=0x.. drosera -c drosera.alerts.toml.j2 send-test-alert --trap-name alert_trap
-```
-
-This will run the tests and you should see the alert being triggered in the console.
-
-
-## Testing
-
-Example tests are included in the `tests` directory. They simulate how Drosera Operators execute traps and determine if a response should be triggered. To run the tests, execute the following command:
+## Test
 
 ```bash
 forge test
 ```
+
+## Dry Run
+
+```bash
+drosera dryrun
+```
+
+## Deploy
+
+```bash
+export DROSERA_PRIVATE_KEY=<your-private-key>
+drosera apply
+```
+
+## License
+
+MIT
